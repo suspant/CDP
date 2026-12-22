@@ -18,18 +18,26 @@ to the clean layer. Bronze, silver and gold are the steps between them.
 
 ## Where each one lives in this project
 
-| Layer | MySQL schema | Role | Written by |
+| Layer | Stored in | Role | Written by |
 |---|---|---|---|
-| Bronze | `bronze` | Data lake: raw JSON, append only | Spark and Flink |
-| Silver | `silver` | Lakehouse: clean, typed, one current row per key | Spark and Flink |
-| Master | `mdm` | Golden customers, cross-reference, review list | Spark |
-| Gold | `gold` | Lakehouse: business-ready marts; `rt_*` tables are live | Spark; Flink for `rt_*` |
-| Control | `ops` | Batch history and watermarks | Spark |
+| Bronze | Iceberg `lake.bronze` | Data lake: raw JSON, append only | Spark and Flink |
+| Silver | MySQL `silver` | Lakehouse: clean, typed, one current row per key | Spark and Flink |
+| Master | MySQL `mdm` | Golden customers, cross-reference, review list | Spark |
+| Gold | MySQL `gold` | Lakehouse: business-ready marts; `rt_*` tables are live | Spark; Flink for `rt_*` |
+| Control | MySQL `ops` | Batch history and watermarks | Spark |
 
-**MySQL as the store.** All layers are in MySQL, as required. This gives the lake and lakehouse *design*, not their
-storage economics: a true lake keeps files (Parquet, Iceberg or Delta) on object storage, which is far cheaper for years
-of history and faster for large scans. Bronze will outgrow MySQL first. When it does, move bronze to Iceberg and keep
-silver, mdm and gold in MySQL. Only the bronze reads and writes change.
+**Two stores.** Raw history only grows, and is written once and rarely read, so bronze is in Apache Iceberg: compressed
+Parquet files that can sit on cheap storage. Silver, master data and gold hold current values that are updated by key and
+looked up quickly, which is what MySQL is good at.
+
+| Iceberg table | One row per | Partitioned by |
+|---|---|---|
+| `bronze.batch_raw` | Source row per batch run | Source table, day |
+| `bronze.cdc_raw` | Kafka message | Source table, Kafka partition, day |
+
+The tables are defined in `BronzeTables.java`. The files are in the `warehouse` volume. MySQL schema `iceberg_catalog` holds
+only the pointer to each table's current version; changing that pointer is what makes a commit atomic when Spark and
+Flink write at the same time. Iceberg 1.12.0 is used because it supports both Spark 4.0 and Flink 1.20.
 
 ## Data flow
 
@@ -63,7 +71,25 @@ older `updated_at`. Raise `OVERLAP_MINUTES` if transactions can stay open longer
 
 **Deletes** are soft (`is_deleted = 1`). The last known values are kept.
 
-**Streaming is at-least-once with keyed upserts**, so replays leave the same result.
+**Streaming to MySQL is at-least-once with keyed upserts**, so replays leave the same result.
+
+**Bronze has no duplicates, although Iceberg has no primary key.** The Kafka position identifies a change. Three rules
+replace the key that MySQL enforced:
+
+- Flink commits bronze files together with a checkpoint. After a crash it resumes from that checkpoint, so nothing is
+  committed twice.
+- A Flink job that starts without its state asks bronze for the highest stored offset of each Kafka partition. It reads
+  from there, or from the committed Kafka offset if that is earlier, and writes only newer messages to bronze. Reading
+  Kafka again from the start therefore repairs silver and leaves bronze unchanged.
+- A Spark batch appends each table in one commit under its own `batch_id`. A failed run stays in bronze under that ID and is
+  never read again, as before.
+
+If Kafka itself is recreated its offsets restart at 0, and bronze skips messages until they pass the stored offsets.
+Clear `bronze.cdc_raw` when you recreate Kafka. Do not stop Flink with `--drain`: rows after the last checkpoint would not be
+committed.
+
+**Bronze needs maintenance.** Flink adds small files at every checkpoint. `spark-batch maintain` merges them and expires old
+table versions. It never removes rows.
 
 **Matching rules** (`CustomerMaster.scala`), comparing national ID, email and phone by keyed hash: same national ID; or same email and birth date; or same phone, birth date
 and name. Different national IDs are never merged; those groups go to `mdm.steward_review`. For each field, a verified
@@ -77,7 +103,7 @@ National ID, phone and email are protected in every store after Oracle. Spark an
 | Place | What it holds | Protected by |
 |---|---|---|
 | Kafka, customer topic | Encrypted source value, in both the before and after image | `EncryptPii`, inside the Debezium connector |
-| `bronze.*` payloads | Encrypted source value | `Protection.scala` for Spark; the connector for the stream, checked again by Flink |
+| Iceberg `bronze.*` payloads | Encrypted source value | `Protection.scala` for Spark; the connector for the stream, checked again by Flink |
 | `silver.rejected_records` payloads | Encrypted source value | Copied from the encrypted input |
 | `silver.customers`, `mdm.customer_golden` | Encrypted clean value, keyed hash, masked value | `SilverTable.java` |
 | `gold.customer_360` | Masked value only, such as `****0101` or `a***@example.com` | Copied from `mdm` |
@@ -103,13 +129,14 @@ does not fall back to plain text, and it does not reject every customer.
 - **Memory** of the connector, Spark and Flink while they work. Flink's checkpoints hold only encrypted values.
 - **Messages put on Kafka by anything other than the connector.** Flink encrypts them, but the topic keeps them as sent.
 - **Oracle's own SQL text**, if someone turns on `log.mining.include.redo.sql` in the connector. Leave it off.
-- **Data written before this protection existed**, including in backups.
+- **Data written before this protection existed**, including in backups and in old Iceberg table versions, which keep their
+  files until `maintain` expires them.
 - **New source columns** with personal data, until they are added to `PiiField.java`.
 
 ### Changing a key
 
-There is no in-place key change yet. Everything derived from Oracle can be rebuilt: stop the jobs, empty Kafka and the
-MySQL layers, set the new keys, then run a full batch and a new connector snapshot. To keep old bronze history readable,
+There is no in-place key change yet. Everything derived from Oracle can be rebuilt: stop the jobs, empty Kafka, the
+Iceberg bronze tables and the MySQL layers, set the new keys, then run a full batch and a new connector snapshot. To keep old bronze history readable,
 keep the old encryption key. `v1` in the stored text leaves room for a later format that supports several keys.
 
 ## Before production
@@ -122,7 +149,9 @@ This is a working development stack, not a hardened one. Still needed:
   losing the job manager also loses window and velocity state, and the counts for that minute can be too low.
 - **Oracle.** Have a DBA approve archive logging, supplemental logging and the CDC account. Archive logs must outlive the
   longest Debezium outage; otherwise a new snapshot is needed.
-- **Retention.** Partition and purge bronze. Every full batch adds a complete copy.
+- **Storage.** Bronze is on a local volume. For S3-compatible storage, set `ICEBERG_WAREHOUSE` to an `s3://` address, add
+  `iceberg-aws-bundle` to both jobs, and set `io-impl` and the S3 endpoint in `BronzeTables.Config`. Not tested here.
+- **Retention.** Decide how long bronze is kept and delete older days. Every full batch adds a complete copy.
 - **Rules.** The fraud limits and matching rules are examples. The amount limit ignores currency.
-- **Operations.** Add a scheduler (cron, Airflow) for the batch, and alerts on `ops.batch_runs` failures, Kafka lag and
+- **Operations.** Add a scheduler (cron, Airflow) for the batch and the daily `maintain`, and alerts on `ops.batch_runs` failures, Kafka lag and
   rejection counts.

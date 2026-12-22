@@ -16,6 +16,8 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <mysql.version>9.1.0</mysql.version>
     <jackson.version>2.18.2</jackson.version>
+    <iceberg.version>1.12.0</iceberg.version>
+    <sqlite.version>3.55.0.0</sqlite.version>
     <junit.version>5.11.4</junit.version>
     <!-- Dummy keys for unit tests only: base64 of "unit-test-dummy-encryption-key-1" and "unit-test-dummy-matching-hash-k2" -->
     <test.encryption.key>dW5pdC10ZXN0LWR1bW15LWVuY3J5cHRpb24ta2V5LTE=</test.encryption.key>

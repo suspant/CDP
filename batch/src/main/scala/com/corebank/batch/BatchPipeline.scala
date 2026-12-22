@@ -3,26 +3,24 @@ package com.corebank.batch
 import java.sql.{Connection, Timestamp}
 import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.TimeZone
-import com.corebank.common.{PiiCipher, PiiHash, SilverRow, SilverTable}
-import org.apache.spark.sql.{Encoder, Encoders, SaveMode, SparkSession}
-import org.apache.spark.sql.functions._
+import com.corebank.common.{BronzeTables, PiiCipher, PiiHash, SilverRow, SilverTable}
+import org.apache.spark.sql.{Encoder, Encoders, SparkSession}
+import org.apache.spark.sql.functions.col
 
 /**
  * Oracle -> bronze -> silver -> master data -> gold.
  *
  *   incremental  rows changed since the last successful run (default)
  *   full         every row; also marks silver rows that no longer exist in Oracle as deleted
+ *   maintain     merges small bronze files and expires old table versions; run it daily
+ *   query "SQL"  prints the result of a query; bronze is lake.bronze.batch_raw and lake.bronze.cdc_raw
  */
 object BatchPipeline {
   private val ReadPartitions = 4
 
   def main(args: Array[String]): Unit = {
-    val full = args.headOption.getOrElse("incremental") match {
-      case "full"        => true
-      case "incremental" => false
-      case other         => sys.error(s"Unknown mode '$other'. Use incremental or full.")
-    }
     PiiCipher.fromEnv(); PiiHash.fromEnv() // stop before reading anything if a key is missing
     TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
     val spark = SparkSession.builder().appName("corebank-batch")
@@ -30,33 +28,41 @@ object BatchPipeline {
       .config("spark.executor.extraJavaOptions", "-Duser.timezone=UTC")
       .config("spark.sql.shuffle.partitions", sys.env.getOrElse("SHUFFLE_PARTITIONS", "4"))
       .getOrCreate()
-    try new BatchPipeline(spark, Db.oracle, Db.mysql).run(full)
-    finally spark.stop()
+    def bronze = new Bronze(spark, BronzeTables.Config.fromEnv())
+    def pipeline = new BatchPipeline(spark, Db.oracle, Db.mysql, bronze)
+    try args.toList match {
+      case Nil | List("incremental") => pipeline.run(full = false)
+      case List("full")              => pipeline.run(full = true)
+      case List("maintain")          => bronze.maintain(sys.env.getOrElse("BRONZE_KEEP_VERSIONS_DAYS", "7").toInt)
+      case List("query", sql)        => bronze; spark.sql(sql).collect().foreach(r => println(r.mkString("\t")))
+      case other => sys.error(s"Unknown arguments '${other.mkString(" ")}'. Use incremental, full, maintain or query \"SQL\".")
+    } finally spark.stop()
   }
 }
 
-class BatchPipeline(spark: SparkSession, oracle: DbConfig, mysql: DbConfig) {
+class BatchPipeline(spark: SparkSession, oracle: DbConfig, mysql: DbConfig, bronze: Bronze) {
   import BatchPipeline.ReadPartitions
 
   def run(full: Boolean): Unit = Db.using(mysql) { lock =>
     // Two batches at once would fight over the staging tables. MySQL frees the lock if this process dies.
     require(Db.queryOne(lock, "SELECT GET_LOCK('corebank_batch', 0)").contains("1"), "Another batch is already running")
-    val startedAt = Instant.now()
+    val startedAt = Instant.now().truncatedTo(ChronoUnit.MILLIS)
     val batchId = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmssSSS").withZone(ZoneOffset.UTC).format(startedAt)
     val scn = Db.using(oracle)(Db.queryOne(_, "SELECT DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER FROM dual")).get.toLong
+    val batch = BatchRun(batchId, Timestamp.from(startedAt), scn)
     execute("INSERT INTO ops.batch_runs (batch_id, mode, snapshot_scn, status) VALUES (?, ?, ?, 'RUNNING')",
       batchId, if (full) "full" else "incremental", scn)
     try {
       val rows = SourceTable.all.map { t =>
-        val n = toBronze(t, batchId, scn, if (full) None else changedSince(t))
-        toSilver(t, batchId, scn)
-        if (full) markDeleted(t, batchId, scn)
+        val n = toBronze(t, batch, if (full) None else changedSince(t))
+        toSilver(t, batch)
+        if (full) markDeleted(t, batch)
         println(s"[batch $batchId] ${t.name}: $n rows")
         n
       }.sum
-      buildMasterAndGold(Timestamp.from(startedAt))
+      buildMasterAndGold(batch.startedAt)
       // Last, so that a failed run is simply read again next time.
-      SourceTable.all.foreach(advanceWatermark(_, batchId))
+      SourceTable.all.foreach(advanceWatermark(_, batch))
       execute("UPDATE ops.batch_runs SET status = 'SUCCESS', rows_read = ?, finished_at = NOW(3) WHERE batch_id = ?", rows, batchId)
       println(s"[batch $batchId] SUCCESS, $rows rows at SCN $scn")
     } catch {
@@ -79,25 +85,19 @@ class BatchPipeline(spark: SparkSession, oracle: DbConfig, mysql: DbConfig) {
       "FROM ops.watermarks WHERE source_table = ?", t.name).map(_.dropRight(3))
   }
 
-  private def toBronze(t: SourceTable, batchId: String, scn: Long, since: Option[String]): Long = {
-    val split = (0 until ReadPartitions).map(i => s"MOD(${t.pk}, $ReadPartitions) = $i").toArray
-    val src = Protection.encryptPii(spark.read.jdbc(oracle.url, t.query(scn, since), split, oracle.props))
-    src.select(
-      lit(batchId).as("batch_id"), lit(t.name).as("source_table"), col(t.pk).cast("long").as("source_pk"),
-      lit(scn).as("source_scn"),
-      to_json(struct(src.columns.toIndexedSeq.map(c => col(c).cast("string").as(c)): _*)).as("payload"))
-      .write.mode(SaveMode.Append).jdbc(mysql.url, "bronze.batch_raw", mysql.props)
-    Db.using(mysql)(Db.queryOne(_, "SELECT COUNT(*) FROM bronze.batch_raw WHERE batch_id = ? AND source_table = ?",
-      batchId, t.name)).get.toLong
+  private def toBronze(t: SourceTable, batch: BatchRun, since: Option[String]): Long = {
+    val src = Protection.encryptPii(spark.read.jdbc(oracle.url, t.query(batch.scn, since), split(t.pk), oracle.props))
+    bronze.append(batch, t.name, t.pk, src)
+    bronze.rows(batch, t.name).count()
   }
 
-  private def toSilver(t: SourceTable, batchId: String, scn: Long): Unit = {
-    val (db, table) = (mysql, t.silver) // locals, so the closures below do not capture this class
+  private def split(pk: String): Array[String] =
+    (0 until ReadPartitions).map(i => s"MOD($pk, $ReadPartitions) = $i").toArray
+
+  private def toSilver(t: SourceTable, batch: BatchRun): Unit = {
+    val (db, table, scn) = (mysql, t.silver, batch.scn) // locals, so the closures below do not capture this class
     implicit val enc: Encoder[SilverRow] = Encoders.javaSerialization(classOf[SilverRow])
-    val split = (0 until ReadPartitions)
-      .map(i => s"batch_id = '$batchId' AND source_table = '${t.name}' AND MOD(source_pk, $ReadPartitions) = $i").toArray
-    spark.read.jdbc(db.url, "bronze.batch_raw", split, db.props)
-      .select("payload").as(Encoders.STRING)
+    bronze.rows(batch, t.name).select("payload").as(Encoders.STRING)
       .map(p => table.toSilver(p, scn, false, "batch"))
       .foreachPartition { (rows: Iterator[SilverRow]) =>
         rows.grouped(5000).foreach { chunk =>
@@ -108,13 +108,19 @@ class BatchPipeline(spark: SparkSession, oracle: DbConfig, mysql: DbConfig) {
       }
   }
 
-  /** Only rows older than this snapshot can be judged: anything newer came from the stream after it was taken. */
-  private def markDeleted(t: SourceTable, batchId: String, scn: Long): Unit =
-    execute(
-      s"UPDATE ${t.silver.target} s LEFT JOIN bronze.batch_raw b ON b.batch_id = ? AND b.source_table = ? " +
-        s"AND b.source_pk = s.${t.silver.pkColumn} SET s.is_deleted = 1, s.source_scn = ?, s.loaded_by = 'batch' " +
-        "WHERE b.source_pk IS NULL AND s.is_deleted = 0 AND s.source_scn < ?",
-      batchId, t.name, scn, scn)
+  /**
+   * Only rows older than this snapshot can be judged: anything newer came from the stream after it was taken.
+   * The stream can also write between the read and the update, so the update checks again.
+   */
+  private def markDeleted(t: SourceTable, batch: BatchRun): Unit = {
+    val (db, scn, pk) = (mysql, batch.scn, t.silver.pkColumn)
+    val current = s"is_deleted = 0 AND source_scn < $scn"
+    val update = s"UPDATE ${t.silver.target} SET is_deleted = 1, source_scn = $scn, loaded_by = 'batch' WHERE $pk = ? AND $current"
+    spark.read.jdbc(db.url, s"(SELECT $pk FROM ${t.silver.target} WHERE $current) s", split(pk), db.props)
+      .join(bronze.rows(batch, t.name).select("source_pk"), col(pk) === col("source_pk"), "left_anti")
+      .as(Encoders.scalaLong)
+      .foreachPartition { (keys: Iterator[Long]) => Db.writeBatches(db, update, keys)(_.setLong(1, _)) }
+  }
 
   private def buildMasterAndGold(asOf: Timestamp): Unit = {
     def silver(name: String) = Db.read(spark, mysql, s"silver.$name")
@@ -127,11 +133,9 @@ class BatchPipeline(spark: SparkSession, oracle: DbConfig, mysql: DbConfig) {
       GoldMarts.dailyBranchSummary(silver("branches"), silver("accounts"), silver("transactions")) -> "gold.daily_branch_summary"))
   }
 
-  private def advanceWatermark(t: SourceTable, batchId: String): Unit =
-    execute(
-      """INSERT INTO ops.watermarks (source_table, watermark_ts)
-        |SELECT * FROM (SELECT ? AS st, MAX(CAST(payload->>'$.UPDATED_AT' AS DATETIME(3))) AS ts
-        |  FROM bronze.batch_raw WHERE batch_id = ? AND source_table = ?) n WHERE ts IS NOT NULL
-        |ON DUPLICATE KEY UPDATE watermark_ts = GREATEST(watermark_ts, n.ts)""".stripMargin,
-      t.name, batchId, t.name)
+  private def advanceWatermark(t: SourceTable, batch: BatchRun): Unit =
+    bronze.maxUpdatedAt(batch, t.name).foreach { ts =>
+      execute("INSERT INTO ops.watermarks (source_table, watermark_ts) VALUES (?, ?) AS n " +
+        "ON DUPLICATE KEY UPDATE watermark_ts = GREATEST(ops.watermarks.watermark_ts, n.watermark_ts)", t.name, ts)
+    }
 }

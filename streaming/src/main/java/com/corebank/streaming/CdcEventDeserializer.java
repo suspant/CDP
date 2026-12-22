@@ -7,7 +7,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.charset.StandardCharsets;
-import java.util.Locale;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.connector.kafka.source.reader.deserializer.KafkaRecordDeserializationSchema;
 import org.apache.flink.util.Collector;
@@ -27,7 +26,7 @@ public class CdcEventDeserializer implements KafkaRecordDeserializationSchema<Cd
         e.topic = rec.topic();
         e.partition = rec.partition();
         e.offset = rec.offset();
-        e.table = rec.topic().substring(rec.topic().lastIndexOf('.') + 1).toUpperCase(Locale.ROOT);
+        e.table = CdcEvent.tableOf(rec.topic());
         String text = new String(rec.value(), StandardCharsets.UTF_8);
         try {
             JsonNode n = JSON.readTree(text);

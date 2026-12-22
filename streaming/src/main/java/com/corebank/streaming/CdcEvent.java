@@ -16,4 +16,9 @@ public class CdcEvent {
     public String row;
     /** The whole message. As in row, personal columns are encrypted. */
     public String envelope;
+
+    /** corebank.CORE.CUSTOMERS -> CUSTOMERS */
+    static String tableOf(String topic) {
+        return topic.substring(topic.lastIndexOf('.') + 1).toUpperCase(java.util.Locale.ROOT);
+    }
 }
