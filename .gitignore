@@ -1,0 +1,7 @@
+target/
+.env
+.idea/
+*.iml
+.bsp/
+metastore_db/
+derby.log
