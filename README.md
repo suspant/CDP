@@ -39,7 +39,8 @@ SELECT * FROM silver.rejected_records;      -- bad rows and why
 SELECT * FROM gold.rt_fraud_alerts;         -- live, from Flink
 ```
 
-`docker compose down -v` deletes the stack and all its data.
+`docker compose stop` pauses the stack and keeps its data. The Oracle, MySQL and Kafka data live only as long as their
+containers, so `docker compose down` loses them. Use `docker compose down -v` to also remove the volumes.
 
 ## Layout
 

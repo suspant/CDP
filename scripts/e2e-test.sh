@@ -11,7 +11,7 @@ my() { docker compose exec -T -e MYSQL_PWD="$MYSQL_ETL_PASSWORD" mysql mysql -ue
 check() { # name, expected, sql, seconds to wait
   local got; for ((i = 0; i <= ${4:-0}; i++)); do got=$(my "$3"); [ "$got" = "$2" ] && break; sleep 1; done
   if [ "$got" = "$2" ]; then echo "PASS  $1"; else echo "FAIL  $1: expected [$2], got [$got]"; FAILED=1; fi; }
-batch() { docker compose run --rm -T spark-batch "$1" >/tmp/corebank-batch.log 2>&1 || { echo "FAIL  $1 batch"; tail -20 /tmp/corebank-batch.log; FAILED=1; }; }
+batch() { docker compose run --rm -T spark-batch "$1" >/tmp/corebank-batch.log 2>&1 || { echo "FAIL  $1 batch"; tail -20 /tmp/corebank-batch.log; return 1; }; }
 
 ID=$(($(date +%s) * 1000)); CH="E2E$(date +%s)"
 echo "== Real time: inserts, update, delete, corrupt message"
@@ -59,9 +59,9 @@ BEGIN
 END;
 /
 SQL
-batch incremental &
+batch incremental & BATCH_PID=$!
 docker compose up -d flink-taskmanager >/dev/null 2>&1
-wait
+wait $BATCH_PID || FAILED=1
 check "no lost or repeated transactions" "50	1775.00" "SELECT COUNT(*), SUM(amount) FROM silver.transactions WHERE channel='${CH}B'"
 check "activity is exact after recovery" "50	1775.00" "SELECT SUM(txn_count), SUM(total_amount) FROM gold.rt_channel_activity_1m WHERE channel='${CH}B'" 60
 check "batch did not revive the deleted row" 1 "SELECT is_deleted FROM silver.customers WHERE customer_id=$((ID / 1000 + 1))"
@@ -74,7 +74,7 @@ ora <<SQL
 DELETE FROM transactions WHERE txn_id = $ID + 1;
 COMMIT;
 SQL
-batch full
+batch full || FAILED=1
 check "marked deleted by batch" "1	batch" "SELECT is_deleted, loaded_by FROM silver.transactions WHERE txn_id=$ID+1"
 curl -fsS --noproxy '*' -X PUT $connector/resume
 want=$(echo "SELECT COUNT(*)||CHR(9)||TO_CHAR(SUM(amount),'FM999999999990.00') FROM transactions WHERE amount>0 AND txn_type<>'XX';" | ora | tr -d '\r')

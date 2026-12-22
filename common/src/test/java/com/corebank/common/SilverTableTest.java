@@ -49,6 +49,7 @@ class SilverTableTest {
         assertEquals("+15550100101", Cleansing.phone("+1 555-010-0101", "1"));
         assertEquals("+15550100101", Cleansing.phone("5550100101", "1"));
         assertEquals("+445550100101", Cleansing.phone("0044 555 010 0101", "1"));
+        assertEquals("+445550100101", Cleansing.phone("(+44) 555 010 0101", "1"));
         assertNull(Cleansing.phone("123", "1"));
         assertEquals("a@b.co", Cleansing.email(" A@B.co "));
         assertNull(Cleansing.email("not-an-email"));

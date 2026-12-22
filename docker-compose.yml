@@ -13,8 +13,9 @@ services:
     volumes:
       - ./infra/oracle:/container-entrypoint-initdb.d:ro
     healthcheck:
-      # Healthy only once the init scripts have finished: ETL can see seeded rows.
-      test: ["CMD-SHELL", "echo 'select count(*) from core.transactions;' | sqlplus -s -L etl/$$ETL_PASSWORD@localhost/FREEPDB1 | grep -qE '[1-9]'"]
+      # Healthy only once the init scripts have finished: ETL can see seeded rows. The whole line must be a number,
+      # because connection errors such as ORA-12514 contain digits too.
+      test: ["CMD-SHELL", "echo 'select count(*) from core.transactions;' | sqlplus -s -L etl/$$ETL_PASSWORD@localhost/FREEPDB1 | grep -qE '^[[:space:]]*[1-9][0-9]*[[:space:]]*$$'"]
       interval: 5s
       timeout: 10s
       retries: 60

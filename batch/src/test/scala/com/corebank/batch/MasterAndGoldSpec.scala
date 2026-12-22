@@ -59,12 +59,15 @@ class MasterAndGoldSpec extends AnyFunSuite with BeforeAndAfterAll {
       (2L, 10L, "CREDIT", BigDecimal(4), "USD", ts("2024-03-02"), "POSTED", 0),
       (3L, 10L, "DEBIT", BigDecimal(1), "USD", ts("2024-03-02"), "POSTED", 0),
       (4L, 10L, "DEBIT", BigDecimal(90), "USD", ts("2024-01-01"), "POSTED", 0),
-      (5L, 10L, "DEBIT", BigDecimal(70), "USD", ts("2024-03-02"), "REVERSED", 0))
+      (5L, 10L, "DEBIT", BigDecimal(70), "USD", ts("2024-03-02"), "REVERSED", 0),
+      (6L, 10L, "CREDIT", BigDecimal(20), "GBP", ts("2024-03-01"), "POSTED", 0)) // foreign currency on a USD account
       .toDF("txn_id", "account_id", "txn_type", "amount", "currency", "txn_ts", "status", "is_deleted")
     val r = GoldMarts.customer360(golden, xref, accounts, txns, ts("2024-03-03")).collect()
       .map(x => x.getAs[String]("currency") -> x).toMap
     def num(cur: String, c: String) = r(cur).getAs[java.math.BigDecimal](c).doubleValue
-    assert(r.size == 2)
+    assert(r.size == 3)
+    assert(num("GBP", "credits_30d") == 20 && num("GBP", "total_balance") == 0)
+    assert(r("GBP").getAs[Long]("active_accounts") == 0)
     assert(num("USD", "total_balance") == 150 && num("EUR", "total_balance") == 5)
     assert(num("USD", "credits_30d") == 7 && num("USD", "debits_30d") == 1)
     assert(r("USD").getAs[Long]("active_accounts") == 1)

@@ -49,7 +49,7 @@ public final class Cleansing {
         String t = text(s);
         if (t == null) return null;
         String digits = t.replaceAll("\\D", "");
-        if (!t.startsWith("+")) {
+        if (!t.startsWith("+") && !t.startsWith("(+")) {
             digits = digits.startsWith("00") ? digits.substring(2)
                     : defaultCountryCode + digits.replaceFirst("^0", "");
         }
