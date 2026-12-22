@@ -1,5 +1,6 @@
 package com.corebank.streaming;
 
+import com.corebank.common.BronzeTables;
 import com.corebank.common.SilverRow;
 import com.corebank.common.SilverTable;
 import java.math.BigDecimal;
@@ -17,21 +18,20 @@ import org.apache.flink.connector.jdbc.JdbcExecutionOptions;
 import org.apache.flink.connector.jdbc.JdbcStatementBuilder;
 import org.apache.flink.connector.jdbc.core.datastream.sink.JdbcSink;
 import org.apache.flink.connector.kafka.source.KafkaSource;
-import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsInitializer;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.windowing.assigners.TumblingEventTimeWindows;
-import org.apache.kafka.clients.consumer.OffsetResetStrategy;
 
 /**
- * Kafka (Debezium change events from Oracle) -> MySQL.
+ * Kafka (Debezium change events from Oracle) -> Iceberg (bronze) and MySQL (everything else).
  *
  *   every event            -> bronze.cdc_raw
  *   cleaned rows           -> silver.*          rejected rows -> silver.rejected_records
  *   new transactions       -> gold.rt_channel_activity_1m, gold.rt_fraud_alerts
  *
- * Delivery is at-least-once and every write is a keyed upsert, so a replay after a failure changes nothing.
+ * Delivery to MySQL is at-least-once and every write is a keyed upsert, so a replay after a failure changes nothing.
+ * Bronze is append-only and exactly once: see {@link BronzeSink}. It becomes visible at each checkpoint.
  */
 public final class CdcStreamingJob {
     private CdcStreamingJob() {}
@@ -39,12 +39,13 @@ public final class CdcStreamingJob {
     public static void main(String[] args) throws Exception {
         StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
         List<String> topics = Arrays.stream(SilverTable.values()).map(t -> "corebank.CORE." + t.name()).toList();
+        BronzeSink bronze = new BronzeSink(BronzeTables.Config.fromEnv());
 
         KafkaSource<CdcEvent> source = KafkaSource.<CdcEvent>builder()
                 .setBootstrapServers(required("KAFKA_BOOTSTRAP"))
                 .setTopics(topics)
                 .setGroupId("corebank-flink")
-                .setStartingOffsets(OffsetsInitializer.committedOffsets(OffsetResetStrategy.EARLIEST))
+                .setStartingOffsets(new StartingOffsets(bronze.nextOffsets))
                 .setDeserializer(new CdcEventDeserializer())
                 .build();
         DataStream<CdcEvent> events = env.fromSource(source,
@@ -53,18 +54,7 @@ public final class CdcStreamingJob {
                         .withIdleness(Duration.ofSeconds(15)),
                 "oracle-cdc").uid("oracle-cdc");
 
-        sink(events, "bronze",
-                "INSERT INTO bronze.cdc_raw (topic, kafka_partition, kafka_offset, source_table, op, source_scn, payload) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?) AS n ON DUPLICATE KEY UPDATE topic = n.topic",
-                (ps, e) -> {
-                    ps.setString(1, e.topic);
-                    ps.setInt(2, e.partition);
-                    ps.setLong(3, e.offset);
-                    ps.setString(4, e.table);
-                    ps.setString(5, e.op);
-                    ps.setLong(6, e.scn);
-                    ps.setString(7, e.envelope);
-                });
+        bronze.append(events);
 
         SingleOutputStreamOperator<SilverRow> silver = events.process(new ToSilver()).uid("to-silver").name("to-silver");
         for (SilverTable t : SilverTable.values()) {

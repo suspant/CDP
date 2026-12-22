@@ -1,6 +1,7 @@
 # CDP: core banking data platform
 
-Moves core banking data from **Oracle** to **MySQL** through bronze, silver, master data and gold layers, in two ways:
+Moves core banking data from **Oracle** through bronze, silver, master data and gold layers, in two ways. Bronze, the raw
+history, is in **Apache Iceberg** tables; silver, master data and gold are in **MySQL**.
 
 - **Batch:** Spark with Scala
 - **Real time:** Debezium, Kafka and Flink
@@ -20,6 +21,7 @@ scripts/register-cdc.sh                           # starts reading the Oracle re
 
 docker compose run --rm spark-batch full          # first load
 docker compose run --rm spark-batch incremental   # every later run
+docker compose run --rm spark-batch maintain      # daily: merges small bronze files; safe while the jobs run
 scripts/e2e-test.sh                               # optional: end-to-end test, local stack only
 ```
 
@@ -39,16 +41,27 @@ SELECT * FROM silver.rejected_records;      -- bad rows and why
 SELECT * FROM gold.rt_fraud_alerts;         -- live, from Flink
 ```
 
+Bronze is not in MySQL. Query it with Spark SQL:
+
+```bash
+docker compose run --rm spark-batch query "SELECT * FROM lake.bronze.cdc_raw LIMIT 10" 2>/dev/null     # every change
+docker compose run --rm spark-batch query "SELECT * FROM lake.bronze.batch_raw LIMIT 10" 2>/dev/null   # every batch run
+```
+
+New changes appear in `cdc_raw` at each Flink checkpoint, every 10 seconds.
+
 `docker compose stop` pauses the stack and keeps its data. The Oracle, MySQL and Kafka data live only as long as their
-containers, so `docker compose down` loses them. Use `docker compose down -v` to also remove the volumes.
+containers, so `docker compose down` loses them. Use `docker compose down -v` to also remove the volumes:
+without MySQL, which holds the Iceberg catalog, the bronze files left in the `warehouse` volume are not usable. Do the same
+when you upgrade a stack from before bronze moved to Iceberg, because MySQL runs its setup scripts only once.
 
 ## Layout
 
 | Path | Content |
 |---|---|
-| `common/` | Cleaning rules and silver upserts shared by both paths (Java) |
-| `batch/` | Spark job: extract, silver, customer matching, gold (Scala) |
-| `streaming/` | Flink job: silver, one-minute activity, fraud rules (Java) |
+| `common/` | Bronze table definitions, cleaning rules and silver upserts shared by both paths (Java) |
+| `batch/` | Spark job: extract, bronze, silver, customer matching, gold, bronze maintenance (Scala) |
+| `streaming/` | Flink job: bronze, silver, one-minute activity, fraud rules (Java) |
 | `infra/` | Oracle schema and sample data, MySQL layers, Debezium connector |
 | `scripts/` | Connector registration and end-to-end test |
 
@@ -58,6 +71,8 @@ containers, so `docker compose down` loses them. Use `docker compose down -v` to
 |---|---|---|
 | `DEFAULT_COUNTRY_CODE` | `1` | Both: country for phone numbers without one. Set the same value for both |
 | `OVERLAP_MINUTES` | `60` | Batch: how far before the watermark to re-read |
+| `ICEBERG_WAREHOUSE` | `file:///warehouse` | Both: where bronze files are stored |
+| `BRONZE_KEEP_VERSIONS_DAYS` | `7` | Batch `maintain`: how long old table versions stay readable |
 | `FRAUD_AMOUNT_LIMIT` | `10000` | Flink: high-amount alert |
 | `FRAUD_MAX_PER_MINUTE` | `5` | Flink: alert above this many transactions per account per minute |
 

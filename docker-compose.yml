@@ -20,7 +20,7 @@ services:
       timeout: 10s
       retries: 60
 
-  mysql: # DESTINATION: bronze, silver, mdm, gold, ops
+  mysql: # DESTINATION: silver, mdm, gold, ops, and the catalog of the Iceberg bronze tables
     image: ${REGISTRY:-docker.io}/library/mysql:8.4
     command: ["--default-time-zone=+00:00"]
     environment:
@@ -74,7 +74,7 @@ services:
       timeout: 5s
       retries: 40
 
-  flink-jobmanager: # REAL TIME: Kafka -> bronze/silver/gold in MySQL
+  flink-jobmanager: # REAL TIME: Kafka -> bronze in Iceberg, silver/gold in MySQL
     image: ${REGISTRY:-docker.io}/library/flink:1.20.3-scala_2.12-java17
     command: standalone-job --job-classname com.corebank.streaming.CdcStreamingJob
     environment: &flink-env
@@ -82,6 +82,7 @@ services:
       MYSQL_URL: jdbc:mysql://mysql:3306
       MYSQL_USER: etl
       MYSQL_PASSWORD: ${MYSQL_ETL_PASSWORD}
+      ICEBERG_WAREHOUSE: file:///warehouse
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: flink-jobmanager
         taskmanager.numberOfTaskSlots: 2
@@ -93,10 +94,11 @@ services:
     volumes:
       - ./streaming/target/streaming-1.0.0.jar:/opt/flink/usrlib/streaming.jar:ro
       - checkpoints:/checkpoints
+      - warehouse:/warehouse
     depends_on:
       kafka: { condition: service_healthy }
       mysql: { condition: service_healthy }
-      checkpoints-init: { condition: service_completed_successfully }
+      volumes-init: { condition: service_completed_successfully }
 
   flink-taskmanager:
     image: ${REGISTRY:-docker.io}/library/flink:1.20.3-scala_2.12-java17
@@ -105,16 +107,22 @@ services:
     volumes:
       - ./streaming/target/streaming-1.0.0.jar:/opt/flink/usrlib/streaming.jar:ro
       - checkpoints:/checkpoints
+      - warehouse:/warehouse
     depends_on: [flink-jobmanager]
 
-  checkpoints-init: # a fresh named volume is root-owned; Flink runs as uid 9999
+  volumes-init: # fresh named volumes are root-owned; Flink and Spark run as uid 9999
     image: ${REGISTRY:-docker.io}/library/flink:1.20.3-scala_2.12-java17
     user: root
-    entrypoint: ["chown", "9999:9999", "/checkpoints"]
-    volumes: ["checkpoints:/checkpoints"]
+    entrypoint: ["chown", "9999:9999", "/checkpoints", "/warehouse"]
+    volumes: ["checkpoints:/checkpoints", "warehouse:/warehouse"]
 
-  spark-batch: # BATCH: run with `docker compose run --rm spark-batch [incremental|full]`
-    image: ${REGISTRY:-docker.io}/apache/spark:4.0.1-scala2.13-java17-ubuntu
+  spark-batch: # BATCH: run with `docker compose run --rm spark-batch [incremental|full|maintain|query "SQL"]`
+    build: # the Spark image with Flink's user id, so both can write to the shared warehouse
+      dockerfile_inline: |
+        FROM ${REGISTRY:-docker.io}/apache/spark:4.0.1-scala2.13-java17-ubuntu
+        USER root
+        RUN useradd --uid 9999 --no-create-home etl
+        USER etl
     profiles: [batch]
     entrypoint:
       - /opt/spark/bin/spark-submit
@@ -133,11 +141,15 @@ services:
       MYSQL_URL: jdbc:mysql://mysql:3306
       MYSQL_USER: etl
       MYSQL_PASSWORD: ${MYSQL_ETL_PASSWORD}
+      ICEBERG_WAREHOUSE: file:///warehouse
     volumes:
       - ./batch/target/batch-1.0.0.jar:/app/batch.jar:ro
+      - warehouse:/warehouse
     depends_on:
       oracle: { condition: service_healthy }
       mysql: { condition: service_healthy }
+      volumes-init: { condition: service_completed_successfully }
 
 volumes:
   checkpoints:
+  warehouse: # Iceberg bronze: data and metadata files
