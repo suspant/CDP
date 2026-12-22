@@ -1,27 +1,8 @@
 -- MySQL destination. One schema per layer. All DATETIME values are UTC.
-CREATE DATABASE bronze; CREATE DATABASE silver; CREATE DATABASE mdm; CREATE DATABASE gold; CREATE DATABASE ops;
-
--- ============ BRONZE: raw, append-only, schema-on-read. Never cleaned, never updated. ============
-CREATE TABLE bronze.batch_raw (
-  batch_id     VARCHAR(40)  NOT NULL,
-  source_table VARCHAR(30)  NOT NULL,
-  source_pk    BIGINT       NOT NULL,
-  source_scn   BIGINT       NOT NULL COMMENT 'Oracle SCN the snapshot was read at',
-  payload      JSON         NOT NULL,
-  ingested_at  DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-  PRIMARY KEY (batch_id, source_table, source_pk)
-);
-CREATE TABLE bronze.cdc_raw (
-  topic           VARCHAR(100) NOT NULL,
-  kafka_partition INT          NOT NULL,
-  kafka_offset    BIGINT       NOT NULL,
-  source_table    VARCHAR(30)  NOT NULL,
-  op              CHAR(1)      NOT NULL COMMENT 'r snapshot, c insert, u update, d delete, ? unreadable',
-  source_scn      BIGINT       NOT NULL COMMENT 'Oracle commit SCN',
-  payload         JSON         NOT NULL,
-  ingested_at     DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-  PRIMARY KEY (topic, kafka_partition, kafka_offset)
-);
+-- Bronze is not here: it is in Iceberg tables, defined in BronzeTables.java. iceberg_catalog only holds the pointer to
+-- each table's current version; Iceberg creates its tables there itself.
+CREATE DATABASE iceberg_catalog;
+CREATE DATABASE silver; CREATE DATABASE mdm; CREATE DATABASE gold; CREATE DATABASE ops;
 
 -- ============ SILVER: typed, cleaned, one current row per business key. ============
 -- Batch and stream both write here. source_scn decides which version wins.

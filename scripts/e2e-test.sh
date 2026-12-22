@@ -1,6 +1,6 @@
 #!/bin/bash
-# End-to-end test against the running local stack. Changes Oracle, then checks what arrives in MySQL.
-# It adds test rows, publishes one corrupt Kafka message and restarts a Flink worker: never run it on a shared system.
+# End-to-end test against the running local stack. Changes Oracle, then checks what arrives in Iceberg and MySQL.
+# It adds test rows, publishes one corrupt Kafka message and restarts Flink: never run it on a shared system.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 source .env
@@ -10,6 +10,10 @@ ora() { { echo "WHENEVER SQLERROR EXIT FAILURE"; echo "SET FEEDBACK OFF HEADING 
 my() { docker compose exec -T -e MYSQL_PWD="$MYSQL_ETL_PASSWORD" mysql mysql -uetl -N -B -e "$1"; }
 check() { # name, expected, sql, seconds to wait
   local got; for ((i = 0; i <= ${4:-0}; i++)); do got=$(my "$3"); [ "$got" = "$2" ] && break; sleep 1; done
+  if [ "$got" = "$2" ]; then echo "PASS  $1"; else echo "FAIL  $1: expected [$2], got [$got]"; FAILED=1; fi; }
+spark() { docker compose run --rm -T spark-batch "$@" 2>/tmp/corebank-spark.log; }
+bronze_check() { # name, expected, sql; each try starts Spark, so allow a few for the next checkpoint
+  local got; for i in 1 2 3; do got=$(spark query "$3" | tail -1); [ "$got" = "$2" ] && break; sleep 5; done
   if [ "$got" = "$2" ]; then echo "PASS  $1"; else echo "FAIL  $1: expected [$2], got [$got]"; FAILED=1; fi; }
 batch() { docker compose run --rm -T spark-batch "$1" >/tmp/corebank-batch.log 2>&1 || { echo "FAIL  $1 batch"; tail -20 /tmp/corebank-batch.log; return 1; }; }
 
@@ -79,4 +83,35 @@ check "marked deleted by batch" "1	batch" "SELECT is_deleted, loaded_by FROM sil
 curl -fsS --noproxy '*' -X PUT $connector/resume
 want=$(echo "SELECT COUNT(*)||CHR(9)||TO_CHAR(SUM(amount),'FM999999999990.00') FROM transactions WHERE amount>0 AND txn_type<>'XX';" | ora | tr -d '\r')
 check "silver equals Oracle" "$want" "SELECT COUNT(*), SUM(amount) FROM silver.transactions WHERE is_deleted=0" 20
+
+echo "== Bronze in Iceberg: Flink loses all its state, then Kafka is read again from the start"
+CDC=lake.bronze.cdc_raw
+ONCE="SELECT COUNT(*) = COUNT(DISTINCT topic, kafka_partition, kafka_offset) FROM $CDC"
+flink_txns="SELECT COUNT(*), COUNT(DISTINCT get_json_object(payload, '\$.after.TXN_ID')) FROM $CDC WHERE source_table='TRANSACTIONS' AND op='c' AND payload LIKE"
+bronze_check "stream rows are in bronze once, despite the worker crash" "50	50" "$flink_txns '%${CH}B%'"
+bronze_check "corrupt message is kept as received" 1 "SELECT COUNT(*) FROM $CDC WHERE op='?' AND payload LIKE '%corrupt $ID%'"
+docker compose kill flink-jobmanager flink-taskmanager >/dev/null 2>&1
+ora <<SQL
+BEGIN
+  FOR i IN 71..90 LOOP
+    INSERT INTO transactions (txn_id, account_id, txn_type, amount, currency, channel, txn_ts, status)
+    VALUES ($ID + i, 5003, 'C', 1, 'USD', '${CH}C', SYS_EXTRACT_UTC(SYSTIMESTAMP), 'POSTED');
+    COMMIT;
+  END LOOP;
+END;
+/
+SQL
+sleep 5 # the group must be empty before its offsets can be moved
+for i in $(seq 20); do
+  docker compose exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
+    --group corebank-flink --reset-offsets --to-earliest --all-topics --execute >/tmp/corebank-reset.log 2>&1 &&
+    ! grep -q Error /tmp/corebank-reset.log && break; sleep 3; done
+docker compose up -d flink-jobmanager flink-taskmanager >/dev/null 2>&1
+check "new rows arrive after the replay" "20	20.00" "SELECT COUNT(*), SUM(amount) FROM silver.transactions WHERE channel='${CH}C'" 90
+bronze_check "the replay adds only the new rows to bronze" "20	20" "$flink_txns '%${CH}C%'"
+bronze_check "no Kafka message is in bronze twice" true "$ONCE"
+bronze_check "each batch run holds a row once" true "SELECT COUNT(*) = COUNT(DISTINCT batch_id, source_table, source_pk) FROM lake.bronze.batch_raw"
+before=$(spark query "SELECT COUNT(*) FROM $CDC" | tail -1)
+spark maintain | grep '^\[maintain\]' || { echo "FAIL  maintenance"; FAILED=1; }
+bronze_check "maintenance keeps every row" "$before" "SELECT COUNT(*) FROM $CDC"
 [ $FAILED = 0 ] && echo "ALL PASSED" || { echo "SOME CHECKS FAILED"; exit 1; }
