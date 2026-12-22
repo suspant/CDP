@@ -12,24 +12,27 @@ import org.apache.spark.sql.functions._
  *   - phone, date of birth and name
  * Matches chain (A=B, B=C gives one group). Two different national IDs are never merged: such a group is split
  * by national ID, members without one stand alone, and all are listed for a data steward to review.
+ *
+ * National ID, phone and email are compared by their keyed hash. Nothing here decrypts them.
  */
 object CustomerMaster {
   final case class Result(golden: DataFrame, xref: DataFrame, review: DataFrame)
 
   private val Attributes =
-    Seq("full_name", "national_id", "date_of_birth", "phone", "email", "address", "city", "kyc_status")
+    Seq("full_name", "national_id", "date_of_birth", "phone", "email", "address", "city", "kyc_status",
+      "national_id_hash", "phone_hash", "email_hash", "national_id_masked", "phone_masked", "email_masked")
 
   def build(customers: DataFrame): Result = {
     val c = customers.where(col("is_deleted") === 0).localCheckpoint()
 
-    val groups = connectedGroups(c).join(c.select("customer_id", "national_id"), "customer_id")
-    val conflicts = groups.groupBy("match_group").agg(countDistinct("national_id").as("ids"))
+    val groups = connectedGroups(c).join(c.select("customer_id", "national_id_hash"), "customer_id")
+    val conflicts = groups.groupBy("match_group").agg(countDistinct("national_id_hash").as("ids"))
     val resolved = groups.join(conflicts, "match_group")
-    val withinId = org.apache.spark.sql.expressions.Window.partitionBy("match_group", "national_id")
+    val withinId = org.apache.spark.sql.expressions.Window.partitionBy("match_group", "national_id_hash")
     val xref = resolved.select(
       col("customer_id"),
       when(col("ids") <= 1, col("match_group"))
-        .when(col("national_id").isNull, col("customer_id"))
+        .when(col("national_id_hash").isNull, col("customer_id"))
         .otherwise(min("customer_id").over(withinId)).as("golden_id")).localCheckpoint()
     val review = resolved.where(col("ids") > 1).select(
       col("customer_id"), col("match_group"),
@@ -50,9 +53,9 @@ object CustomerMaster {
     def key(prefix: String, cols: String*): Column =
       when(cols.map(col(_).isNotNull).reduce(_ && _), concat_ws("|", lit(prefix) +: cols.map(col(_).cast("string")): _*))
     val edges = c.select(col("customer_id"), explode(array(
-      key("ID", "national_id"),
-      key("EMAIL", "email", "date_of_birth"),
-      key("PHONE", "phone", "date_of_birth", "full_name"))).as("key"))
+      key("ID", "national_id_hash"),
+      key("EMAIL", "email_hash", "date_of_birth"),
+      key("PHONE", "phone_hash", "date_of_birth", "full_name"))).as("key"))
       .where(col("key").isNotNull).localCheckpoint()
 
     var labels = c.select(col("customer_id"), col("customer_id").as("match_group")).localCheckpoint()

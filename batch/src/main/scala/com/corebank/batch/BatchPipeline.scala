@@ -5,7 +5,7 @@ import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.TimeZone
-import com.corebank.common.{BronzeTables, SilverRow, SilverTable}
+import com.corebank.common.{BronzeTables, PiiCipher, PiiHash, SilverRow, SilverTable}
 import org.apache.spark.sql.{Encoder, Encoders, SparkSession}
 import org.apache.spark.sql.functions.col
 
@@ -21,6 +21,7 @@ object BatchPipeline {
   private val ReadPartitions = 4
 
   def main(args: Array[String]): Unit = {
+    PiiCipher.fromEnv(); PiiHash.fromEnv() // stop before reading anything if a key is missing
     TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
     val spark = SparkSession.builder().appName("corebank-batch")
       .config("spark.sql.session.timeZone", "UTC")
@@ -85,7 +86,7 @@ class BatchPipeline(spark: SparkSession, oracle: DbConfig, mysql: DbConfig, bron
   }
 
   private def toBronze(t: SourceTable, batch: BatchRun, since: Option[String]): Long = {
-    val src = spark.read.jdbc(oracle.url, t.query(batch.scn, since), split(t.pk), oracle.props)
+    val src = Protection.encryptPii(spark.read.jdbc(oracle.url, t.query(batch.scn, since), split(t.pk), oracle.props))
     bronze.append(batch, t.name, t.pk, src)
     bronze.rows(batch, t.name).count()
   }

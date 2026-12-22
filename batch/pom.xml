@@ -34,6 +34,7 @@
         <groupId>org.scalatest</groupId><artifactId>scalatest-maven-plugin</artifactId><version>2.2.0</version>
         <executions><execution><goals><goal>test</goal></goals></execution></executions>
         <configuration>
+          <environmentVariables><PII_ENCRYPTION_KEY>${test.encryption.key}</PII_ENCRYPTION_KEY><PII_HASH_KEY>${test.hash.key}</PII_HASH_KEY></environmentVariables>
           <!-- Spark needs these JDK internals opened outside spark-submit -->
           <argLine>--add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/java.net=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/sun.util.calendar=ALL-UNNAMED</argLine>
         </configuration>

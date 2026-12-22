@@ -14,7 +14,7 @@ public class CdcEvent {
     public long tsMs;
     /** The changed row: "after", or "before" for a delete. */
     public String row;
-    /** The whole message. */
+    /** The whole message. As in row, personal columns are encrypted. */
     public String envelope;
 
     /** corebank.CORE.CUSTOMERS -> CUSTOMERS */

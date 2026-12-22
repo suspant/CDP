@@ -22,13 +22,19 @@ public enum SilverTable {
         }
     },
     CUSTOMERS("customer_id", "full_name", "national_id", "date_of_birth", "phone", "email", "address", "city",
-            "kyc_status", "source_updated_at") {
+            "kyc_status", "source_updated_at", "national_id_hash", "phone_hash", "email_hash",
+            "national_id_masked", "phone_masked", "email_masked") {
         @Override String[] clean(Row r) {
+            String nationalId = r.pii(PiiField.NATIONAL_ID), phone = r.pii(PiiField.PHONE), email = r.pii(PiiField.EMAIL);
+            PiiCipher cipher = PiiCipher.fromEnv();
+            PiiHash hash = PiiHash.fromEnv();
             return new String[] {r.id("CUSTOMER_ID"), r.required("FULL_NAME", Cleansing.titleCase(r.get("FULL_NAME"))),
-                Cleansing.nationalId(r.get("NATIONAL_ID")), Cleansing.date(r.get("DATE_OF_BIRTH")),
-                Cleansing.phone(r.get("PHONE"), COUNTRY_CODE), Cleansing.email(r.get("EMAIL")),
+                cipher.encrypt("NATIONAL_ID", nationalId), Cleansing.date(r.get("DATE_OF_BIRTH")),
+                cipher.encrypt("PHONE", phone), cipher.encrypt("EMAIL", email),
                 Cleansing.text(r.get("ADDRESS")), Cleansing.titleCase(r.get("CITY")),
-                Cleansing.upper(r.get("KYC_STATUS")), Cleansing.timestamp(r.get("UPDATED_AT"))};
+                Cleansing.upper(r.get("KYC_STATUS")), Cleansing.timestamp(r.get("UPDATED_AT")),
+                hash.hash(PiiField.NATIONAL_ID, nationalId), hash.hash(PiiField.PHONE, phone), hash.hash(PiiField.EMAIL, email),
+                PiiField.NATIONAL_ID.mask(nationalId), PiiField.PHONE.mask(phone), PiiField.EMAIL.mask(email)};
         }
     },
     ACCOUNTS("account_id", "customer_id", "branch_id", "account_type", "currency", "balance", "status", "opened_at",
@@ -52,7 +58,6 @@ public enum SilverTable {
         }
     };
 
-    private static final String COUNTRY_CODE = System.getenv().getOrDefault("DEFAULT_COUNTRY_CODE", "1");
     private static final ObjectMapper JSON = new ObjectMapper();
 
     public final List<String> columns;
@@ -72,7 +77,11 @@ public enum SilverTable {
         return "silver." + name().toLowerCase(java.util.Locale.ROOT);
     }
 
-    /** Never throws: a row that breaks a rule comes back with rejectReason set. */
+    /**
+     * A row that breaks a rule comes back with rejectReason set. Expects the {@link PiiField} columns encrypted, and
+     * throws IllegalStateException if they are plain or the key is wrong: that is a setup error, and rejecting every
+     * customer because of it would hide it.
+     */
     public SilverRow toSilver(String payload, long scn, boolean deleted, String loadedBy) {
         SilverRow out = new SilverRow();
         out.table = name();
@@ -88,6 +97,8 @@ public enum SilverTable {
             out.values[0] = out.pk;
             // A delete only needs the key. It must succeed even if the row's content would be rejected.
             if (!deleted) out.values = clean(row);
+        } catch (IllegalStateException e) {
+            throw e;
         } catch (Exception e) {
             String m = String.valueOf(e.getMessage());
             out.rejectReason = m.substring(0, Math.min(m.length(), 255));
@@ -147,6 +158,11 @@ public enum SilverTable {
         String get(String column) {
             JsonNode v = node.get(column);
             return v == null || v.isNull() ? null : v.asText();
+        }
+
+        /** Decrypted and cleaned. */
+        String pii(PiiField f) {
+            return f.clean(PiiCipher.fromEnv().decrypt(f.name(), get(f.name())));
         }
 
         String required(String column, String cleaned) {

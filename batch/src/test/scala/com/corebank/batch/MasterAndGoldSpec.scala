@@ -2,13 +2,12 @@ package com.corebank.batch
 
 import java.sql.Timestamp
 import org.apache.spark.sql.SparkSession
-import org.scalatest.BeforeAndAfterAll
+import org.apache.spark.sql.functions.{concat, lit}
 import org.scalatest.funsuite.AnyFunSuite
 
-class MasterAndGoldSpec extends AnyFunSuite with BeforeAndAfterAll {
+class MasterAndGoldSpec extends AnyFunSuite {
   private lazy val spark = SparkSession.builder().master("local[2]").config("spark.ui.enabled", "false")
     .config("spark.sql.shuffle.partitions", "2").config("spark.sql.session.timeZone", "UTC").getOrCreate()
-  override def afterAll(): Unit = spark.stop()
 
   private type C = (Long, String, String, String, String, String, String, String, String, String, Int)
   private def customer(id: Long, name: String, nid: String = null, dob: String = "1990-01-01", phone: String = null,
@@ -17,8 +16,11 @@ class MasterAndGoldSpec extends AnyFunSuite with BeforeAndAfterAll {
 
   private def build(rows: C*) = {
     val s = spark; import s.implicits._
-    CustomerMaster.build(rows.toDF("customer_id", "full_name", "national_id", "date_of_birth", "phone", "email",
-      "address", "city", "kyc_status", "source_updated_at", "is_deleted"))
+    val plain = rows.toDF("customer_id", "full_name", "national_id", "date_of_birth", "phone", "email",
+      "address", "city", "kyc_status", "source_updated_at", "is_deleted")
+    // Stand-ins for the hash and mask that silver holds; the real ones are covered by ProtectionSpec.
+    CustomerMaster.build(Seq("national_id", "phone", "email").foldLeft(plain)((d, c) =>
+      d.withColumn(c + "_hash", concat(lit("h:"), d(c))).withColumn(c + "_masked", concat(lit("m:"), d(c)))))
   }
   private def xref(r: CustomerMaster.Result) = r.xref.collect().map(x => x.getLong(0) -> x.getLong(1)).toMap
 
@@ -44,13 +46,15 @@ class MasterAndGoldSpec extends AnyFunSuite with BeforeAndAfterAll {
     assert(g.length == 1)
     assert(g(0).getAs[String]("full_name") == "Verified Name")
     assert(g(0).getAs[String]("email") == "a@x.co")
+    assert(g(0).getAs[String]("email_hash") == "h:a@x.co" && g(0).getAs[String]("email_masked") == "m:a@x.co")
     assert(g(0).getAs[Long]("source_records") == 2)
   }
 
   test("customer 360 does not multiply balances and keeps currencies apart") {
     val s = spark; import s.implicits._
     def ts(d: String) = Timestamp.valueOf(d + " 12:00:00")
-    val golden = Seq((1L, "A")).toDF("golden_id", "full_name")
+    val golden = Seq((1L, "A", "enc:v1:x", "****1A", "****0101", "a***@x.co"))
+      .toDF("golden_id", "full_name", "phone", "national_id_masked", "phone_masked", "email_masked")
     val xref = Seq((1L, 1L), (2L, 1L)).toDF("customer_id", "golden_id")
     val accounts = Seq((10L, 1L, 7L, "USD", BigDecimal(100), "ACTIVE", 0), (11L, 2L, 7L, "USD", BigDecimal(50), "CLOSED", 0),
       (12L, 2L, 7L, "EUR", BigDecimal(5), "ACTIVE", 0), (13L, 2L, 7L, "EUR", BigDecimal(999), "ACTIVE", 1))
@@ -68,6 +72,7 @@ class MasterAndGoldSpec extends AnyFunSuite with BeforeAndAfterAll {
     assert(r.size == 3)
     assert(num("GBP", "credits_30d") == 20 && num("GBP", "total_balance") == 0)
     assert(r("GBP").getAs[Long]("active_accounts") == 0)
+    assert(r("USD").getAs[String]("phone_masked") == "****0101" && !r("USD").schema.fieldNames.contains("phone"))
     assert(num("USD", "total_balance") == 150 && num("EUR", "total_balance") == 5)
     assert(num("USD", "credits_30d") == 7 && num("USD", "debits_30d") == 1)
     assert(r("USD").getAs[Long]("active_accounts") == 1)
