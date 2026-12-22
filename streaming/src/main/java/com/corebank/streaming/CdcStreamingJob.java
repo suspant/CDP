@@ -1,5 +1,7 @@
 package com.corebank.streaming;
 
+import com.corebank.common.PiiCipher;
+import com.corebank.common.PiiHash;
 import com.corebank.common.SilverRow;
 import com.corebank.common.SilverTable;
 import java.math.BigDecimal;
@@ -37,6 +39,8 @@ public final class CdcStreamingJob {
     private CdcStreamingJob() {}
 
     public static void main(String[] args) throws Exception {
+        PiiCipher.fromEnv(); // stop at submission if a key is missing
+        PiiHash.fromEnv();
         StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
         List<String> topics = Arrays.stream(SilverTable.values()).map(t -> "corebank.CORE." + t.name()).toList();
 

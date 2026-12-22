@@ -64,6 +64,9 @@ services:
         REGISTRY: ${REGISTRY:-docker.io}
     environment:
       ORACLE_CDC_PASSWORD: ${ORACLE_CDC_PASSWORD}
+      PII_ENCRYPTION_KEY: ${PII_ENCRYPTION_KEY:?See README, Run it}
+    volumes:
+      - ./connect/target/connect-1.0.0.jar:/opt/plugins/corebank/connect.jar:ro
     ports: ["127.0.0.1:8083:8083"]
     depends_on:
       kafka: { condition: service_healthy }
@@ -82,6 +85,8 @@ services:
       MYSQL_URL: jdbc:mysql://mysql:3306
       MYSQL_USER: etl
       MYSQL_PASSWORD: ${MYSQL_ETL_PASSWORD}
+      PII_ENCRYPTION_KEY: ${PII_ENCRYPTION_KEY:?See README, Run it}
+      PII_HASH_KEY: ${PII_HASH_KEY:?See README, Run it}
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: flink-jobmanager
         taskmanager.numberOfTaskSlots: 2
@@ -133,6 +138,8 @@ services:
       MYSQL_URL: jdbc:mysql://mysql:3306
       MYSQL_USER: etl
       MYSQL_PASSWORD: ${MYSQL_ETL_PASSWORD}
+      PII_ENCRYPTION_KEY: ${PII_ENCRYPTION_KEY:?See README, Run it}
+      PII_HASH_KEY: ${PII_HASH_KEY:?See README, Run it}
     volumes:
       - ./batch/target/batch-1.0.0.jar:/app/batch.jar:ro
     depends_on:

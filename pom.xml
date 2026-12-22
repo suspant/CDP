@@ -8,6 +8,7 @@
   <modules>
     <module>common</module>
     <module>batch</module>
+    <module>connect</module>
     <module>streaming</module>
   </modules>
   <properties>
@@ -16,6 +17,9 @@
     <mysql.version>9.1.0</mysql.version>
     <jackson.version>2.18.2</jackson.version>
     <junit.version>5.11.4</junit.version>
+    <!-- Dummy keys for unit tests only: base64 of "unit-test-dummy-encryption-key-1" and "unit-test-dummy-matching-hash-k2" -->
+    <test.encryption.key>dW5pdC10ZXN0LWR1bW15LWVuY3J5cHRpb24ta2V5LTE=</test.encryption.key>
+    <test.hash.key>dW5pdC10ZXN0LWR1bW15LW1hdGNoaW5nLWhhc2gtazI=</test.hash.key>
   </properties>
   <dependencyManagement>
     <dependencies>
@@ -27,7 +31,9 @@
     <pluginManagement>
       <plugins>
         <plugin><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin>
-        <plugin><artifactId>maven-surefire-plugin</artifactId><version>3.5.2</version></plugin>
+        <plugin><artifactId>maven-surefire-plugin</artifactId><version>3.5.2</version>
+          <configuration><environmentVariables><PII_ENCRYPTION_KEY>${test.encryption.key}</PII_ENCRYPTION_KEY><PII_HASH_KEY>${test.hash.key}</PII_HASH_KEY></environmentVariables></configuration>
+        </plugin>
         <plugin>
           <artifactId>maven-shade-plugin</artifactId>
           <version>3.6.0</version>

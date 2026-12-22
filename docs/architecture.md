@@ -65,17 +65,59 @@ older `updated_at`. Raise `OVERLAP_MINUTES` if transactions can stay open longer
 
 **Streaming is at-least-once with keyed upserts**, so replays leave the same result.
 
-**Matching rules** (`CustomerMaster.scala`): same national ID; or same email and birth date; or same phone, birth date
+**Matching rules** (`CustomerMaster.scala`), comparing national ID, email and phone by keyed hash: same national ID; or same email and birth date; or same phone, birth date
 and name. Different national IDs are never merged; those groups go to `mdm.steward_review`. For each field, a verified
 record wins, then the newest. `golden_id` is the lowest customer ID in the group, so it changes if a lower ID joins later:
 do not store it permanently in other systems without following `mdm.customer_xref`.
+
+## Personal data
+
+National ID, phone and email are protected in every store after Oracle. Spark and Flink use the same classes in `common`.
+
+| Place | What it holds | Protected by |
+|---|---|---|
+| Kafka, customer topic | Encrypted source value, in both the before and after image | `EncryptPii`, inside the Debezium connector |
+| `bronze.*` payloads | Encrypted source value | `Protection.scala` for Spark; the connector for the stream, checked again by Flink |
+| `silver.rejected_records` payloads | Encrypted source value | Copied from the encrypted input |
+| `silver.customers`, `mdm.customer_golden` | Encrypted clean value, keyed hash, masked value | `SilverTable.java` |
+| `gold.customer_360` | Masked value only, such as `****0101` or `a***@example.com` | Copied from `mdm` |
+
+An unreadable Kafka message is encrypted whole in bronze and in rejections, because nobody knows what is in it.
+
+**Encryption** is AES-256-GCM. The nonce is derived from the value, so the same value always gives the same text. That is
+what lets batch and stream write identical rows and makes replays harmless. The cost is that someone who can read the
+tables can see that two values are equal, though not what they are.
+
+**Matching** uses HMAC-SHA256 of the cleaned value under a second key. A plain hash would not do: there are few enough
+phone numbers to hash them all and compare. Building `mdm` and `gold` never decrypts anything.
+
+**Failures are loud.** A missing key, a wrong key or a plain value where an encrypted one is expected stops the job. It
+does not fall back to plain text, and it does not reject every customer.
+
+### What is still plain text
+
+- **Oracle**, its redo logs and its archive logs.
+- **Names, birth dates, addresses and cities**, in every layer. `gold.customer_360` shows the full name.
+- **Part of each masked value**: up to the last four characters, or an email's first letter and domain.
+- **Network traffic from Oracle** to Spark and to the connector, until TLS is added.
+- **Memory** of the connector, Spark and Flink while they work. Flink's checkpoints hold only encrypted values.
+- **Messages put on Kafka by anything other than the connector.** Flink encrypts them, but the topic keeps them as sent.
+- **Oracle's own SQL text**, if someone turns on `log.mining.include.redo.sql` in the connector. Leave it off.
+- **Data written before this protection existed**, including in backups.
+- **New source columns** with personal data, until they are added to `PiiField.java`.
+
+### Changing a key
+
+There is no in-place key change yet. Everything derived from Oracle can be rebuilt: stop the jobs, empty Kafka and the
+MySQL layers, set the new keys, then run a full batch and a new connector snapshot. To keep old bronze history readable,
+keep the old encryption key. `v1` in the stored text leaves room for a later format that supports several keys.
 
 ## Before production
 
 This is a working development stack, not a hardened one. Still needed:
 
-- **Security.** National IDs, phones and emails are stored in clear text, including in bronze. Add encryption or masking,
-  TLS, per-role access, and a secret manager in place of `.env`.
+- **Security.** Add TLS on every connection, per-role access, and a secret manager in place of `.env`. Decide whether
+  names, birth dates and addresses need the same protection as national IDs, phones and emails.
 - **Availability.** Kafka and Flink run as single nodes. Use replicated Kafka and Flink high availability. Without Flink HA,
   losing the job manager also loses window and velocity state, and the counts for that minute can be too low.
 - **Oracle.** Have a DBA approve archive logging, supplemental logging and the CDC account. Archive logs must outlive the

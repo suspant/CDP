@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent><groupId>com.corebank</groupId><artifactId>corebank-cdp</artifactId><version>1.0.0</version></parent>
+  <artifactId>connect</artifactId>
+  <!-- Same version as the Kafka image in infra/connect/Dockerfile -->
+  <properties><kafka.version>3.9.1</kafka.version></properties>
+  <dependencies>
+    <dependency>
+      <groupId>com.corebank</groupId><artifactId>common</artifactId><version>1.0.0</version>
+      <!-- The encryption classes use only the JDK -->
+      <exclusions><exclusion><groupId>com.fasterxml.jackson.core</groupId><artifactId>*</artifactId></exclusion></exclusions>
+    </dependency>
+    <dependency><groupId>org.apache.kafka</groupId><artifactId>connect-api</artifactId><version>${kafka.version}</version><scope>provided</scope></dependency>
+    <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>${junit.version}</version><scope>test</scope></dependency>
+  </dependencies>
+  <build><plugins><plugin><artifactId>maven-shade-plugin</artifactId></plugin></plugins></build>
+</project>

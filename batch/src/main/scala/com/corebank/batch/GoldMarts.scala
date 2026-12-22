@@ -9,7 +9,7 @@ object GoldMarts {
   private def posted(txns: DataFrame) = live(txns).where(col("status") === "POSTED")
   private def total(when_ : Column): Column = coalesce(sum(when(when_, col("amount"))), lit(0)).cast("decimal(28,2)")
 
-  /** One row per golden customer and currency. Currencies are never added together. */
+  /** One row per golden customer and currency, with contact details masked. Currencies are never added together. */
   def customer360(golden: DataFrame, xref: DataFrame, accounts: DataFrame, txns: DataFrame, asOf: Timestamp): DataFrame = {
     val recent = col("txn_ts") >= lit(asOf) - expr("INTERVAL 30 DAYS") && col("txn_ts") <= lit(asOf)
     val owned = live(accounts).join(xref, "customer_id")
@@ -26,7 +26,7 @@ object GoldMarts {
     balances.join(activity, Seq("golden_id", "currency"), "full_outer")
       .select(col("golden_id"), col("currency"), coalesce(col("active_accounts"), lit(0L)).as("active_accounts"),
         money("total_balance"), money("credits_30d"), money("debits_30d"), col("last_txn_ts"))
-      .join(golden.select("golden_id", "full_name"), "golden_id")
+      .join(golden.select("golden_id", "full_name", "national_id_masked", "phone_masked", "email_masked"), "golden_id")
   }
 
   def dailyBranchSummary(branches: DataFrame, accounts: DataFrame, txns: DataFrame): DataFrame =

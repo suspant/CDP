@@ -14,6 +14,8 @@
   "log.mining.strategy": "online_catalog",
   "decimal.handling.mode": "string",
   "time.precision.mode": "connect",
+  "transforms": "encryptPii",
+  "transforms.encryptPii.type": "com.corebank.connect.EncryptPii",
   "tombstones.on.delete": "false",
   "heartbeat.interval.ms": "10000",
   "schema.history.internal.kafka.bootstrap.servers": "kafka:9092",

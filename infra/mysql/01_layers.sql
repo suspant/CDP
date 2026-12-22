@@ -1,6 +1,10 @@
 -- MySQL destination. One schema per layer. All DATETIME values are UTC.
 CREATE DATABASE bronze; CREATE DATABASE silver; CREATE DATABASE mdm; CREATE DATABASE gold; CREATE DATABASE ops;
 
+-- National ID, phone and email are never stored in plain text. NATIONAL_ID, PHONE and EMAIL inside bronze and rejected
+-- payloads, and the columns of the same name in silver and mdm, hold AES-256-GCM text starting with "enc:v1:".
+-- *_hash columns hold a keyed hash for matching and lookup. *_masked columns are safe to show in reports.
+
 -- ============ BRONZE: raw, append-only, schema-on-read. Never cleaned, never updated. ============
 CREATE TABLE bronze.batch_raw (
   batch_id     VARCHAR(40)  NOT NULL,
@@ -38,13 +42,19 @@ CREATE TABLE silver.branches (
 CREATE TABLE silver.customers (
   customer_id       BIGINT PRIMARY KEY,
   full_name         VARCHAR(120),
-  national_id       VARCHAR(40),
+  national_id       VARCHAR(512) CHARACTER SET ascii COLLATE ascii_bin,
   date_of_birth     DATE,
-  phone             VARCHAR(40),
-  email             VARCHAR(120),
+  phone             VARCHAR(512) CHARACTER SET ascii COLLATE ascii_bin,
+  email             VARCHAR(1024) CHARACTER SET ascii COLLATE ascii_bin,
   address           VARCHAR(200),
   city              VARCHAR(60),
   kyc_status        VARCHAR(20),
+  national_id_hash   CHAR(64) CHARACTER SET ascii COLLATE ascii_bin,
+  phone_hash         CHAR(64) CHARACTER SET ascii COLLATE ascii_bin,
+  email_hash         CHAR(64) CHARACTER SET ascii COLLATE ascii_bin,
+  national_id_masked VARCHAR(20),
+  phone_masked       VARCHAR(20),
+  email_masked       VARCHAR(130),
   source_updated_at DATETIME(3),
   is_deleted        TINYINT NOT NULL DEFAULT 0,
   source_scn        BIGINT NOT NULL,
@@ -97,9 +107,15 @@ CREATE TABLE silver.rejected_records (
 -- ============ MDM: one golden record per real customer. ============
 CREATE TABLE mdm.customer_golden (
   golden_id        BIGINT PRIMARY KEY COMMENT 'Lowest customer_id in the matched group',
-  full_name        VARCHAR(120), national_id VARCHAR(40), date_of_birth DATE,
-  phone            VARCHAR(40), email VARCHAR(120), address VARCHAR(200), city VARCHAR(60),
+  full_name        VARCHAR(120), date_of_birth DATE, address VARCHAR(200), city VARCHAR(60),
   kyc_status       VARCHAR(20),
+  national_id      VARCHAR(512) CHARACTER SET ascii COLLATE ascii_bin,
+  phone            VARCHAR(512) CHARACTER SET ascii COLLATE ascii_bin,
+  email            VARCHAR(1024) CHARACTER SET ascii COLLATE ascii_bin,
+  national_id_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin,
+  phone_hash       CHAR(64) CHARACTER SET ascii COLLATE ascii_bin,
+  email_hash       CHAR(64) CHARACTER SET ascii COLLATE ascii_bin,
+  national_id_masked VARCHAR(20), phone_masked VARCHAR(20), email_masked VARCHAR(130),
   source_records   BIGINT NOT NULL
 );
 CREATE TABLE mdm.customer_xref (
@@ -118,6 +134,9 @@ CREATE TABLE gold.customer_360 (
   golden_id       BIGINT NOT NULL,
   currency        CHAR(3) NOT NULL,
   full_name       VARCHAR(120),
+  national_id_masked VARCHAR(20),
+  phone_masked    VARCHAR(20),
+  email_masked    VARCHAR(130),
   active_accounts BIGINT NOT NULL,
   total_balance   DECIMAL(28,2) NOT NULL,
   credits_30d     DECIMAL(28,2) NOT NULL,

@@ -2,6 +2,8 @@ package com.corebank.streaming;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.corebank.common.PiiCipher;
+import com.corebank.common.SilverTable;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -71,6 +73,46 @@ class StreamingFunctionsTest {
     void unreadableMessageIsKeptNotThrown() {
         CdcEvent e = read("{broken \"json");
         assertEquals("?", e.op);
-        assertEquals("\"{broken \\\"json\"", e.envelope);
+        assertFalse(e.envelope.contains("broken"));
+        String stored = e.envelope.substring(1, e.envelope.length() - 1); // a JSON string
+        assertEquals("{broken \"json", PiiCipher.fromEnv().decrypt(PiiCipher.MESSAGE, stored));
+    }
+
+    private static final String CUSTOMER = "{\"CUSTOMER_ID\":1,\"FULL_NAME\":\"asha sample\",\"NATIONAL_ID\":\"%s\","
+            + "\"DATE_OF_BIRTH\":577065600000,\"PHONE\":\"%s\",\"EMAIL\":\"%s\",\"CITY\":\"northport\"}";
+
+    private static CdcEvent customer(String nationalId, String phone, String email) {
+        String row = CUSTOMER.formatted(nationalId, phone, email);
+        return read("{\"op\":\"u\",\"before\":" + row + ",\"after\":" + row + ",\"source\":{\"commit_scn\":\"9\"}}");
+    }
+
+    @Test
+    void personalColumnsAreEncryptedWhetherOrNotTheConnectorDidIt() {
+        PiiCipher c = PiiCipher.fromEnv();
+        CdcEvent plain = customer("NID-1001-A", "+1 555-010-0101", "Asha@Example.com");
+        for (String s : List.of(plain.row, plain.envelope)) {
+            assertFalse(s.contains("1001") || s.contains("0101") || s.contains("Example"), s);
+        }
+        CdcEvent encrypted = customer(c.encrypt("NATIONAL_ID", "NID-1001-A"), c.encrypt("PHONE", "+1 555-010-0101"),
+                c.encrypt("EMAIL", "Asha@Example.com"));
+        assertEquals(encrypted.row, plain.row);
+        assertEquals(encrypted.envelope, plain.envelope);
+    }
+
+    @Test
+    void batchAndStreamGiveTheSameProtectedRow() {
+        PiiCipher c = PiiCipher.fromEnv();
+        String batch = CUSTOMER.replace("577065600000", "\"1988-04-15\"").formatted(c.encrypt("NATIONAL_ID", "NID-1001-A"),
+                c.encrypt("PHONE", "+1 555-010-0101"), c.encrypt("EMAIL", "Asha@Example.com"));
+        String[] fromStream = SilverTable.CUSTOMERS.toSilver(
+                customer("NID-1001-A", "+1 555-010-0101", "Asha@Example.com").row, 9, false, "stream").values;
+        assertArrayEquals(SilverTable.CUSTOMERS.toSilver(batch, 9, false, "batch").values, fromStream);
+        assertNotNull(fromStream[SilverTable.CUSTOMERS.columns.indexOf("phone_hash")]);
+    }
+
+    @Test
+    void dataFromAnotherKeyStopsTheJob() {
+        String foreign = new PiiCipher(new byte[32]).encrypt("PHONE", "+15550100101");
+        assertThrows(IllegalStateException.class, () -> customer("N", foreign, "a@b.co"));
     }
 }

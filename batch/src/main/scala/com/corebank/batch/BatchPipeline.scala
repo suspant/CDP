@@ -4,7 +4,7 @@ import java.sql.{Connection, Timestamp}
 import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
 import java.util.TimeZone
-import com.corebank.common.{SilverRow, SilverTable}
+import com.corebank.common.{PiiCipher, PiiHash, SilverRow, SilverTable}
 import org.apache.spark.sql.{Encoder, Encoders, SaveMode, SparkSession}
 import org.apache.spark.sql.functions._
 
@@ -23,6 +23,7 @@ object BatchPipeline {
       case "incremental" => false
       case other         => sys.error(s"Unknown mode '$other'. Use incremental or full.")
     }
+    PiiCipher.fromEnv(); PiiHash.fromEnv() // stop before reading anything if a key is missing
     TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
     val spark = SparkSession.builder().appName("corebank-batch")
       .config("spark.sql.session.timeZone", "UTC")
@@ -80,7 +81,7 @@ class BatchPipeline(spark: SparkSession, oracle: DbConfig, mysql: DbConfig) {
 
   private def toBronze(t: SourceTable, batchId: String, scn: Long, since: Option[String]): Long = {
     val split = (0 until ReadPartitions).map(i => s"MOD(${t.pk}, $ReadPartitions) = $i").toArray
-    val src = spark.read.jdbc(oracle.url, t.query(scn, since), split, oracle.props)
+    val src = Protection.encryptPii(spark.read.jdbc(oracle.url, t.query(scn, since), split, oracle.props))
     src.select(
       lit(batchId).as("batch_id"), lit(t.name).as("source_table"), col(t.pk).cast("long").as("source_pk"),
       lit(scn).as("source_scn"),

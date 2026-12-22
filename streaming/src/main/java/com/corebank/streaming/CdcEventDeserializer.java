@@ -1,8 +1,11 @@
 package com.corebank.streaming;
 
+import com.corebank.common.PiiCipher;
+import com.corebank.common.PiiField;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
@@ -10,6 +13,10 @@ import org.apache.flink.connector.kafka.source.reader.deserializer.KafkaRecordDe
 import org.apache.flink.util.Collector;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 
+/**
+ * Debezium already encrypts personal columns before they reach Kafka (see EncryptPii in the connect module). They are
+ * checked here and encrypted if they are not, so nothing after this class ever holds them in plain text.
+ */
 public class CdcEventDeserializer implements KafkaRecordDeserializationSchema<CdcEvent> {
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -35,17 +42,34 @@ public class CdcEventDeserializer implements KafkaRecordDeserializationSchema<Cd
             e.scn = Long.parseLong(scn);
             e.op = op;
             e.tsMs = source.path("ts_ms").asLong(rec.timestamp());
+            boolean pii = encryptPii(n.path("before")) | encryptPii(n.path("after"));
             e.row = row.toString();
-            e.envelope = text;
+            e.envelope = pii ? n.toString() : text;
+        } catch (IllegalStateException wrongKey) {
+            throw wrongKey; // every customer would be affected: stop the job instead of rejecting them all
         } catch (Exception bad) {
             // Keep it in bronze and reject it later. Throwing here would stop the job on one bad message.
+            // Nobody knows what an unreadable message contains, so all of it is encrypted.
             e.op = "?";
             e.scn = 0;
             e.tsMs = rec.timestamp();
-            e.envelope = JsonNodeFactory.instance.textNode(text).toString();
+            e.envelope = JsonNodeFactory.instance.textNode(PiiCipher.fromEnv().encrypt(PiiCipher.MESSAGE, text)).toString();
             e.row = e.envelope;
         }
         out.collect(e);
+    }
+
+    /** Returns whether the row has personal columns. */
+    private static boolean encryptPii(JsonNode row) {
+        boolean found = false;
+        for (PiiField f : PiiField.values()) {
+            JsonNode v = row.get(f.name());
+            if (v == null || v.isNull()) continue;
+            String plain = v.isValueNode() ? v.asText() : v.toString();
+            ((ObjectNode) row).put(f.name(), PiiCipher.fromEnv().ensureEncrypted(f.name(), plain));
+            found = true;
+        }
+        return found;
     }
 
     @Override
